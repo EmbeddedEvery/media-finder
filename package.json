@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node launch.js",
     "dev": "node launch.js --dev",
-    "check": "node --check main.js && node --check preload.js && node --check scanner.js && node --check duplicates.js && node --check store.js && node --check launch.js && node --check renderer/app.js"
+    "check": "node --check main.js && node --check preload.js && node --check scanner.js && node --check duplicates.js && node --check store.js && node --check launch.js && node --check renderer/frame-check.js && node --check renderer/app.js"
   },
   "keywords": [
     "electron",
@@ -14,7 +14,34 @@
     "offline",
     "search"
   ],
-  "license": "MIT",
+  "license": "GPL-3.0",
+  "build": {
+    "appId": "com.embeddedevery.media-finder",
+    "productName": "Media Finder",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "scanner.js",
+      "duplicates.js",
+      "store.js",
+      "renderer/**/*"
+    ],
+    "mac": {
+      "icon": "renderer/logo.png",
+      "category": "public.app-category.utilities",
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64"
+          ]
+        }
+      ]
+    }
+  },
   "devDependencies": {
     "electron": "^45.4.1"
   }

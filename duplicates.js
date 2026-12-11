@@ -36,8 +36,10 @@ function isSegmentName(rawName) {
   return /(?:-|\b)seg\s*\d+|_\d+$|\d{2}\.\d{2}\.\d{2}\.\d{3}/i.test(name);
 }
 
+const nameCollator = new Intl.Collator('zh-CN', { numeric: true });
+
 function makeGroup(key, label, type, groupFiles, extra = {}) {
-  const sorted = groupFiles.slice().sort((a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true }));
+  const sorted = groupFiles.slice().sort((a, b) => nameCollator.compare(a.name, b.name));
   const totalSize = sorted.reduce((sum, file) => sum + (Number(file.size) || 0), 0);
   const maxSize = sorted.reduce((max, file) => Math.max(max, Number(file.size) || 0), 0);
   return {
@@ -89,20 +91,32 @@ function findDuplicates(files) {
   }
 
   const groups = [];
+  const idSetByKey = new Map();
   for (const [key, groupFiles] of idBuckets.entries()) {
     if (groupFiles.length < 2) continue;
-    groups.push(makeGroup(key, key.slice(key.indexOf('|') + 1), key.slice(0, key.indexOf('|')), groupFiles));
+    const sep = key.indexOf('|');
+    groups.push(makeGroup(key, key.slice(sep + 1), key.slice(0, sep), groupFiles));
+    idSetByKey.set(key, new Set(groupFiles.map(fileKey)));
   }
 
-  const coveredByWorkId = groups.map((group) => new Set(group.files.map(fileKey)));
   for (const [nameKey, groupFiles] of nameBuckets.entries()) {
     if (groupFiles.length < 2) continue;
 
     // 同名且已全部落在同一个番号组里，跳过，避免重复展示
-    const ids = new Set(groupFiles.map((file) => idByFile.get(fileKey(file))).filter(Boolean));
-    if (ids.size === 1) {
-      const allCovered = coveredByWorkId.some((set) => groupFiles.every((file) => set.has(fileKey(file))));
-      if (allCovered) continue;
+    let onlyWorkId = null;
+    let sameWorkId = true;
+    for (const file of groupFiles) {
+      const workId = idByFile.get(fileKey(file));
+      if (!workId) continue;
+      if (onlyWorkId === null) onlyWorkId = workId;
+      else if (onlyWorkId !== workId) {
+        sameWorkId = false;
+        break;
+      }
+    }
+    if (sameWorkId && onlyWorkId !== null) {
+      const idSet = idSetByKey.get(`${groupFiles[0].type}|${onlyWorkId}`);
+      if (idSet && groupFiles.every((file) => idSet.has(fileKey(file)))) continue;
     }
 
     const sizes = new Set(groupFiles.map((file) => Number(file.size) || 0));

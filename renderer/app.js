@@ -13,6 +13,10 @@ let duplicateGroups = [];
 let selectedPaths = new Set();
 let previewState = null;
 let previewToken = 0;
+let frameCache = new Map();
+let autoCompareToken = 0;
+let autoCompareRunning = false;
+let overlayMode = 'scan';
 
 function escapeHtml(value) {
   return String(value)
@@ -42,6 +46,12 @@ function formatDate(ms) {
   if (Number.isNaN(date.getTime())) return '—';
   const pad = (n) => String(n).padStart(2, '0');
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function formatDuration(ms) {
+  const seconds = Math.max(0, Math.round((Number(ms) || 0) / 1000));
+  if (seconds < 60) return `${seconds} 秒`;
+  return `${Math.floor(seconds / 60)} 分 ${String(seconds % 60).padStart(2, '0')} 秒`;
 }
 
 let toastTimer = null;
@@ -139,6 +149,89 @@ function filteredFiles() {
   return files;
 }
 
+let activePlayerFile = null;
+let playerToken = 0;
+
+function updateSearchSelectionUI() {
+  const files = filteredFiles();
+  const count = selectedPaths.size;
+  $('search-selected-count').textContent = `已选 ${count} 项`;
+  $('search-move-selected').disabled = count === 0;
+  $('search-trash-selected').disabled = count === 0;
+  const selectAll = $('search-select-all');
+  if (selectAll) {
+    selectAll.checked = files.length > 0 && files.every((file) => selectedPaths.has(file.path));
+    selectAll.indeterminate = count > 0 && !selectAll.checked;
+  }
+}
+
+async function openSearchPlayer(file) {
+  if (!file) return;
+  activePlayerFile = file;
+  const token = ++playerToken;
+  $('search-player').classList.remove('hidden');
+  $('player-resizer').classList.remove('hidden');
+  $('player-title').textContent = file.name;
+  $('player-subtitle').textContent = `${TYPE_LABEL[file.type] || file.type} · ${formatSize(file.size)}`;
+  $('player-meta').textContent = `${file.path}\n修改于 ${formatDate(file.mtime)}`;
+
+  document.querySelectorAll('#result-list .file-row').forEach((row) => {
+    row.classList.toggle('active-playing', row.dataset.path === file.path);
+  });
+
+  const media = $('player-media');
+  media.innerHTML = '<div class="preview-audio-art">正在加载…</div>';
+  const url = await unwrap(mediaApp.fileUrl(file.path));
+  if (!url || token !== playerToken || !activePlayerFile) return;
+
+  if (file.type === 'video') {
+    media.innerHTML = `<video controls autoplay preload="metadata" src="${escapeHtml(url)}"></video>`;
+  } else if (file.type === 'image') {
+    media.innerHTML = `<img src="${escapeHtml(url)}" alt="${escapeHtml(file.name)}">`;
+  } else {
+    media.innerHTML = `<audio controls autoplay src="${escapeHtml(url)}"></audio>`;
+  }
+}
+
+function closeSearchPlayer() {
+  activePlayerFile = null;
+  playerToken += 1;
+  $('search-player').classList.add('hidden');
+  $('player-resizer').classList.add('hidden');
+  $('player-media').innerHTML = '';
+  document.querySelectorAll('#result-list .file-row.active-playing').forEach((row) => {
+    row.classList.remove('active-playing');
+  });
+}
+
+async function movePaths(paths) {
+  if (!paths.length) return false;
+  const result = await unwrap(mediaApp.moveFiles(paths));
+  if (!result || result.canceled) return false;
+
+  const movedFrom = result.moved.map((item) => item.from);
+  if (movedFrom.length) {
+    const index = await unwrap(mediaApp.removeIndexedFiles(movedFrom));
+    if (index) {
+      indexData = index;
+      renderStats();
+      renderResults();
+    }
+    const movedSet = new Set(movedFrom);
+    selectedPaths = new Set([...selectedPaths].filter((p) => !movedSet.has(p)));
+    if (activePlayerFile && movedSet.has(activePlayerFile.path)) closeSearchPlayer();
+    updateSearchSelectionUI();
+    await refreshDuplicates();
+  }
+
+  if (result.failed.length) {
+    toast(`已移动 ${movedFrom.length} 个文件，${result.failed.length} 个失败`, true);
+  } else if (movedFrom.length) {
+    toast(`已移动 ${movedFrom.length} 个文件到 ${result.targetDir}`);
+  }
+  return movedFrom.length > 0;
+}
+
 function renderResults() {
   const files = filteredFiles();
   const list = $('result-list');
@@ -160,7 +253,11 @@ function renderResults() {
   empty.classList.remove('show');
   const terms = ui.query.toLowerCase().split(/\s+/).filter(Boolean);
   const shown = files.slice(0, ui.visible);
-  list.innerHTML = shown.map((file) => `<div class="file-row" data-path="${escapeHtml(file.path)}">
+  list.innerHTML = shown.map((file) => {
+    const checked = selectedPaths.has(file.path) ? 'checked' : '';
+    const active = activePlayerFile && activePlayerFile.path === file.path ? 'active-playing' : '';
+    return `<div class="file-row ${active}" data-path="${escapeHtml(file.path)}">
+    <span class="row-check"><input type="checkbox" class="row-check-input" ${checked} aria-label="选择文件" /></span>
     <div class="file-main">
       <span class="type-badge type-${escapeHtml(file.type)}">${TYPE_CHAR[file.type] || '文'}</span>
       <span class="file-text">
@@ -174,12 +271,14 @@ function renderResults() {
     <span class="row-actions">
       <button class="row-btn" data-action="reveal" title="在文件夹中显示">定位</button>
     </span>
-  </div>`).join('');
+  </div>`;
+  }).join('');
 
   $('load-more-wrap').classList.toggle('hidden', files.length <= ui.visible);
   if (files.length > ui.visible) {
     $('load-more').textContent = `加载更多（已显示 ${shown.length} / ${files.length}）`;
   }
+  updateSearchSelectionUI();
 }
 
 function onProgress(progress) {
@@ -205,6 +304,8 @@ async function startScan() {
     return;
   }
   scanning = true;
+  overlayMode = 'scan';
+  $('cancel-scan').textContent = '取消扫描';
   $('scan-overlay').classList.remove('hidden');
   $('progress-fill').style.width = '12%';
   $('progress-fill').classList.add('indeterminate');
@@ -241,20 +342,124 @@ async function startScan() {
 /* ---------------- 重复检查与预览 ---------------- */
 
 async function refreshDuplicates() {
+  autoCompareToken += 1;
   const groups = await unwrap(mediaApp.findDuplicates());
   if (!groups) return;
+  frameCache.clear();
   duplicateGroups = groups;
-  const valid = new Set(groups.flatMap((group) => group.files.map((file) => file.path)));
-  selectedPaths = new Set([...selectedPaths].filter((path) => valid.has(path)));
   $('dup-badge').textContent = groups.length;
   renderDuplicates();
+  if (ui.view === 'duplicates') runAutoFrameComparison();
+}
+
+function updateDupStatus(text) {
+  const node = $('dup-status');
+  if (node) node.textContent = text;
+}
+
+function removeGroupFromUI(groupKey) {
+  const section = Array.from(document.querySelectorAll('.dup-group')).find((el) => el.dataset.group === groupKey);
+  if (section) section.remove();
+  $('dup-badge').textContent = duplicateGroups.length;
+  $('dup-summary').textContent = `${duplicateGroups.length} 组 · 点击任意文件直接打开`;
+  if (!duplicateGroups.length) $('dup-empty').classList.add('show');
+}
+
+function updateGroupFrameUI(group) {
+  const section = Array.from(document.querySelectorAll('.dup-group')).find((el) => el.dataset.group === group.key);
+  if (!section) return;
+  const frameInfo = frameCache.get(group.key);
+  if (!frameInfo) return;
+
+  const tagNode = section.querySelector('.dup-group-title .tag-frame, .dup-group-title .tag-frame-ok');
+  if (tagNode) {
+    tagNode.className = `tag ${frameInfo.similar.length ? 'tag-frame' : 'tag-frame-ok'}`;
+    tagNode.textContent = frameInfo.similar.length ? `${frameInfo.similar.length} 组画面相似` : '画面均不同';
+  }
+
+  const descNode = section.querySelector('.dup-desc');
+  if (descNode) {
+    const frameDesc = ` · 帧比对 ${formatDuration(frameInfo.stats.durationMs)}${frameInfo.stats.errors ? `，${frameInfo.stats.errors} 个失败` : ''}`;
+    descNode.textContent = `${group.count} 个文件 · 共 ${formatSize(group.totalSize)}${group.hasSegments ? ' · 含分段导出' : ''}${frameDesc}`;
+  }
+
+  const keepPaths = new Set(group.files.map((file) => file.path));
+  let nextIndex = 0;
+  section.querySelectorAll('.dup-row').forEach((row) => {
+    if (!keepPaths.has(row.dataset.path)) {
+      row.remove();
+      return;
+    }
+    row.dataset.index = String(nextIndex);
+    const file = group.files[nextIndex];
+    const badge = row.querySelector('.frame-badge');
+    if (file && badge) badge.outerHTML = frameBadge(group, file);
+    nextIndex += 1;
+  });
+}
+
+async function runAutoFrameComparison() {
+  if (autoCompareRunning) return;
+  autoCompareRunning = true;
+  const token = autoCompareToken;
+  const groupsToCheck = duplicateGroups.slice();
+  let compared = 0;
+  let similar = 0;
+
+  try {
+    for (const group of groupsToCheck) {
+      if (token !== autoCompareToken || ui.view !== 'duplicates') return;
+      const candidates = group.files.filter((file) => file.type === 'video' || file.type === 'image');
+      if (!candidates.length) continue;
+
+      updateDupStatus(`正在自动比对画面 ${compared + 1}/${groupsToCheck.length}…`);
+      const result = await window.FrameCheck.compare(candidates, (progress) => {
+        if (token === autoCompareToken) {
+          updateDupStatus(`正在比对 ${group.label || group.id} · ${progress.files}/${progress.totalFiles}`);
+        }
+      });
+      if (token !== autoCompareToken) return;
+
+      compared += 1;
+      if (!result.similar.length) {
+        duplicateGroups = duplicateGroups.filter((item) => item.key !== group.key);
+        removeGroupFromUI(group.key);
+        continue;
+      }
+
+      const similarPaths = new Set(result.similar.flat());
+      group.files = group.files.filter((file) => similarPaths.has(file.path));
+      group.count = group.files.length;
+      group.totalSize = group.files.reduce((sum, file) => sum + (Number(file.size) || 0), 0);
+
+      frameCache.set(group.key, result);
+      similar += result.similar.length;
+      updateGroupFrameUI(group);
+    }
+    updateDupStatus(`自动比对完成 · ${compared} 组已比对 · 保留 ${duplicateGroups.length} 组${similar ? `（${similar} 组画面相似）` : ''}`);
+  } catch (error) {
+    updateDupStatus(`自动比对失败：${error && error.message ? error.message : String(error)}`);
+  } finally {
+    autoCompareRunning = false;
+  }
+}
+
+function frameBadge(group, file) {
+  const info = frameCache.get(group.key);
+  if (!info) return '<span class="frame-badge frame-skip">等待比对</span>';
+  const error = info.errors[file.path];
+  if (error) return `<span class="frame-badge frame-error" title="${escapeHtml(error)}">取帧失败</span>`;
+  const hash = info.results[file.path];
+  if (!hash) return '<span class="frame-badge frame-skip">未比对</span>';
+  const isSimilar = info.similar.some((paths) => paths.includes(file.path));
+  const title = `画面指纹：${escapeHtml(hash.slice(0, 32))}…`;
+  return `<span class="frame-badge ${isSimilar ? 'frame-same' : ''}" title="${title}">${isSimilar ? '画面相似 · ' : ''}${escapeHtml(hash.slice(0, 8))}</span>`;
 }
 
 function renderDuplicates() {
   const list = $('dup-list');
   const empty = $('dup-empty');
-  $('dup-summary').textContent = `${duplicateGroups.length} 组 · 已选 ${selectedPaths.size} 个文件`;
-  $('dup-delete').disabled = selectedPaths.size === 0;
+  $('dup-summary').textContent = `${duplicateGroups.length} 组 · 点击任意文件直接打开`;
 
   if (!duplicateGroups.length) {
     list.innerHTML = '';
@@ -264,27 +469,35 @@ function renderDuplicates() {
   empty.classList.remove('show');
 
   list.innerHTML = duplicateGroups.map((group) => {
-    const selectedCount = group.files.filter((file) => selectedPaths.has(file.path)).length;
+    const frameInfo = frameCache.get(group.key);
     const rows = group.files.map((file, index) => {
-      const isSelected = selectedPaths.has(file.path);
-      const thumb = file.type === 'image'
-        ? `<div class="dup-thumb" data-image-path="${escapeHtml(file.path)}"></div>`
-        : `<div class="dup-thumb"><span class="type-badge type-${escapeHtml(file.type)}" style="width:28px;height:28px">${TYPE_CHAR[file.type] || '文'}</span></div>`;
-      return `<div class="dup-row ${isSelected ? 'selected' : ''}" data-group="${escapeHtml(group.key)}" data-index="${index}" data-path="${escapeHtml(file.path)}">
-        <input type="checkbox" class="dup-check" ${isSelected ? 'checked' : ''} />
-        ${thumb}
-        <div class="dup-info">
-          <div class="dup-name" title="${escapeHtml(file.name)}">${escapeHtml(file.name)}</div>
-          <div class="dup-path" title="${escapeHtml(file.dir || '')}">${escapeHtml(file.dir || '')}</div>
+      const preview = file.type === 'video'
+        ? `<video class="dup-preview-video" data-video-path="${escapeHtml(file.path)}" muted playsinline preload="metadata"></video>`
+        : file.type === 'image'
+          ? `<img class="dup-preview-image" data-image-path="${escapeHtml(file.path)}" alt="">`
+          : `<div class="dup-preview-audio">${TYPE_CHAR[file.type] || '音'} 音频文件 · 无画面预览</div>`;
+
+      return `<div class="dup-row" data-group="${escapeHtml(group.key)}" data-index="${index}" data-path="${escapeHtml(file.path)}" title="点击直接打开文件">
+        <div class="dup-row-main">
+          <div class="dup-info">
+            <div class="dup-name" title="${escapeHtml(file.name)}">${escapeHtml(file.name)}</div>
+            <div class="dup-path" title="${escapeHtml(file.dir || '')}">${escapeHtml(file.dir || '')}</div>
+            ${frameBadge(group, file)}
+          </div>
+          <span class="dup-size">${formatSize(file.size)}</span>
         </div>
-        <span class="dup-size">${formatSize(file.size)}</span>
-        <span class="dup-row-actions">
-          <button class="btn btn-ghost" data-row-action="preview">预览</button>
-          <button class="btn btn-ghost" data-row-action="open">打开</button>
-          <button class="btn btn-ghost" data-row-action="reveal">定位</button>
-        </span>
+        <div class="dup-media-preview">${preview}</div>
       </div>`;
     }).join('');
+
+    const frameTag = frameInfo
+      ? (frameInfo.similar.length
+        ? `<span class="tag tag-frame">${frameInfo.similar.length} 组画面相似</span>`
+        : '<span class="tag tag-frame-ok">画面均不同</span>')
+      : '<span class="tag tag-frame-ok">正在比对…</span>';
+    const frameDesc = frameInfo
+      ? ` · 帧比对 ${formatDuration(frameInfo.stats.durationMs)}${frameInfo.stats.errors ? `，${frameInfo.stats.errors} 个失败` : ''}`
+      : '';
 
     return `<section class="dup-group" data-group="${escapeHtml(group.key)}">
       <header class="dup-group-head">
@@ -292,47 +505,63 @@ function renderDuplicates() {
           <span class="dup-id">${escapeHtml(group.label || group.id)}</span>
           <span class="tag tag-dup">${TYPE_LABEL[group.type] || group.type}</span>
           <span class="tag ${group.reason === 'same-name' ? 'tag-name' : ''}">${group.reason === 'same-name' ? (group.sameSize ? '同名同大小' : '文件名相同') : '番号归并'}</span>
-          <span class="dup-desc">${group.count} 个文件 · 共 ${formatSize(group.totalSize)}${group.hasSegments ? ' · 含分段导出' : ''}</span>
-        </div>
-        <div class="dup-group-actions">
-          <button class="btn btn-ghost" data-group-action="keep-first">保留第一个，选中其余</button>
-          <button class="btn btn-ghost" data-group-action="clear">取消选择</button>
-          <span class="dup-selected">已选 ${selectedCount}</span>
+          ${frameTag}
+          <span class="dup-desc">${group.count} 个文件 · 共 ${formatSize(group.totalSize)}${group.hasSegments ? ' · 含分段导出' : ''}${frameDesc}</span>
         </div>
       </header>
       ${rows}
     </section>`;
   }).join('');
 
-  fillImageThumbs();
+  fillMediaPreviews();
 }
 
-async function fillImageThumbs() {
-  const nodes = Array.from(document.querySelectorAll('.dup-thumb[data-image-path]')).slice(0, 120);
-  for (const node of nodes) {
-    const url = await unwrap(mediaApp.fileUrl(node.dataset.imagePath));
-    if (url && node.isConnected) node.innerHTML = `<img src="${escapeHtml(url)}" alt="">`;
+let mediaPreviewObserver = null;
+
+function loadPreviewNode(node) {
+  if (!node.isConnected) return;
+  if (node.dataset.videoPath) {
+    const videoPath = node.dataset.videoPath;
+    delete node.dataset.videoPath;
+    node.src = `media://frame.local/?path=${encodeURIComponent(videoPath)}`;
+    const seek = () => {
+      if (!node.isConnected) return;
+      const duration = node.duration;
+      node.currentTime = Number.isFinite(duration) && duration > 0.2 ? Math.min(1, duration / 2) : 0.1;
+    };
+    if (node.readyState >= 1) seek();
+    else node.addEventListener('loadedmetadata', seek, { once: true });
+    node.addEventListener('error', () => {
+      if (node.parentElement) node.parentElement.innerHTML = '<span class="preview-failed">预览失败</span>';
+    }, { once: true });
+  } else if (node.dataset.imagePath) {
+    const imagePath = node.dataset.imagePath;
+    delete node.dataset.imagePath;
+    unwrap(mediaApp.fileUrl(imagePath)).then((url) => {
+      if (url && node.isConnected) node.src = url;
+    });
   }
 }
 
-function refreshDupSelectionUI() {
-  $('dup-summary').textContent = `${duplicateGroups.length} 组 · 已选 ${selectedPaths.size} 个文件`;
-  $('dup-delete').disabled = selectedPaths.size === 0;
+function fillMediaPreviews() {
+  if (mediaPreviewObserver) mediaPreviewObserver.disconnect();
+  const nodes = document.querySelectorAll('.dup-preview-video[data-video-path], .dup-preview-image[data-image-path]');
+  if (!nodes.length) return;
 
-  document.querySelectorAll('.dup-group').forEach((section) => {
-    const group = duplicateGroups.find((item) => item.key === section.dataset.group);
-    if (!group) return;
-    const count = group.files.filter((file) => selectedPaths.has(file.path)).length;
-    const label = section.querySelector('.dup-selected');
-    if (label) label.textContent = `已选 ${count}`;
-  });
+  if (typeof IntersectionObserver === 'undefined') {
+    nodes.forEach(loadPreviewNode);
+    return;
+  }
 
-  document.querySelectorAll('.dup-row').forEach((row) => {
-    const isSelected = selectedPaths.has(row.dataset.path);
-    row.classList.toggle('selected', isSelected);
-    const checkbox = row.querySelector('.dup-check');
-    if (checkbox) checkbox.checked = isSelected;
-  });
+  mediaPreviewObserver = new IntersectionObserver((entries, observer) => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue;
+      observer.unobserve(entry.target);
+      loadPreviewNode(entry.target);
+    }
+  }, { rootMargin: '200px 0px' });
+
+  nodes.forEach((node) => mediaPreviewObserver.observe(node));
 }
 
 function shortNames(paths, limit = 8) {
@@ -599,7 +828,10 @@ async function init() {
   });
 
   $('scan-btn').addEventListener('click', startScan);
-  $('cancel-scan').addEventListener('click', () => mediaApp.cancelScan().catch(() => {}));
+  $('cancel-scan').addEventListener('click', () => {
+    if (overlayMode === 'frame') window.FrameCheck.cancel();
+    else mediaApp.cancelScan().catch(() => {});
+  });
 
   $('hidden-toggle').addEventListener('change', (event) => {
     settings.includeHidden = event.target.checked;
@@ -637,11 +869,95 @@ async function init() {
     const row = event.target.closest('.file-row');
     if (!row) return;
     const filePath = row.dataset.path;
+    if (event.target.classList.contains('row-check-input')) {
+      if (event.target.checked) selectedPaths.add(filePath);
+      else selectedPaths.delete(filePath);
+      updateSearchSelectionUI();
+      return;
+    }
     if (event.target.closest('[data-action="reveal"]')) {
       await unwrap(mediaApp.revealFile(filePath));
       return;
     }
-    await unwrap(mediaApp.openFile(filePath));
+    const file = indexData.files.find((item) => item.path === filePath);
+    if (file) openSearchPlayer(file);
+  });
+
+  $('search-select-all').addEventListener('change', (event) => {
+    const files = filteredFiles();
+    if (event.target.checked) {
+      files.forEach((file) => selectedPaths.add(file.path));
+    } else {
+      selectedPaths.clear();
+    }
+    renderResults();
+  });
+
+  $('search-move-selected').addEventListener('click', async () => {
+    await movePaths([...selectedPaths]);
+  });
+
+  $('search-trash-selected').addEventListener('click', async () => {
+    const paths = [...selectedPaths];
+    if (!paths.length) return;
+    if (!window.confirm(`确定将选中的 ${paths.length} 个文件移到废纸篓吗？`)) return;
+    await trashPaths(paths);
+    if (activePlayerFile && !indexData.files.some((f) => f.path === activePlayerFile.path)) {
+      closeSearchPlayer();
+    }
+    updateSearchSelectionUI();
+  });
+
+  $('player-close').addEventListener('click', closeSearchPlayer);
+
+  (() => {
+    const resizer = $('player-resizer');
+    const player = $('search-player');
+    const workspace = document.querySelector('.search-workspace');
+    if (!resizer || !player || !workspace) return;
+    let dragging = false;
+    let startX = 0;
+    let startWidth = 0;
+
+    resizer.addEventListener('mousedown', (event) => {
+      event.preventDefault();
+      dragging = true;
+      startX = event.clientX;
+      startWidth = player.getBoundingClientRect().width;
+      resizer.classList.add('dragging');
+      document.body.style.userSelect = 'none';
+      document.body.style.cursor = 'col-resize';
+    });
+
+    document.addEventListener('mousemove', (event) => {
+      if (!dragging) return;
+      const maxW = workspace.getBoundingClientRect().width * 0.75;
+      const nextW = Math.max(260, Math.min(maxW, startWidth - (event.clientX - startX)));
+      player.style.width = `${Math.round(nextW)}px`;
+    });
+
+    document.addEventListener('mouseup', () => {
+      if (!dragging) return;
+      dragging = false;
+      resizer.classList.remove('dragging');
+      document.body.style.userSelect = '';
+      document.body.style.cursor = '';
+    });
+  })();
+  $('player-open').addEventListener('click', async () => {
+    if (activePlayerFile) await unwrap(mediaApp.openFile(activePlayerFile.path));
+  });
+  $('player-reveal').addEventListener('click', async () => {
+    if (activePlayerFile) await unwrap(mediaApp.revealFile(activePlayerFile.path));
+  });
+  $('player-move').addEventListener('click', async () => {
+    if (activePlayerFile) await movePaths([activePlayerFile.path]);
+  });
+  $('player-trash').addEventListener('click', async () => {
+    if (!activePlayerFile) return;
+    if (!window.confirm(`确定将「${activePlayerFile.name}」移到废纸篓吗？`)) return;
+    await trashPaths([activePlayerFile.path]);
+    closeSearchPlayer();
   });
 
   $('load-more').addEventListener('click', () => {
@@ -649,51 +965,11 @@ async function init() {
     renderResults();
   });
 
-  $('dup-list').addEventListener('change', (event) => {
-    if (!event.target.matches('.dup-check')) return;
-    const row = event.target.closest('.dup-row');
-    if (!row) return;
-    if (event.target.checked) selectedPaths.add(row.dataset.path);
-    else selectedPaths.delete(row.dataset.path);
-    refreshDupSelectionUI();
-  });
-
   $('dup-list').addEventListener('click', async (event) => {
-    const groupButton = event.target.closest('[data-group-action]');
-    if (groupButton) {
-      const section = groupButton.closest('.dup-group');
-      const group = duplicateGroups.find((item) => item.key === section.dataset.group);
-      if (!group) return;
-      if (groupButton.dataset.groupAction === 'keep-first') {
-        group.files.slice(1).forEach((file) => selectedPaths.add(file.path));
-      } else {
-        group.files.forEach((file) => selectedPaths.delete(file.path));
-      }
-      refreshDupSelectionUI();
-      return;
-    }
-
-    const rowButton = event.target.closest('[data-row-action]');
-    if (rowButton) {
-      const row = rowButton.closest('.dup-row');
-      const group = duplicateGroups.find((item) => item.key === row.dataset.group);
-      const file = group && group.files[Number(row.dataset.index)];
-      if (!file) return;
-      if (rowButton.dataset.rowAction === 'preview') openPreview(group.key, Number(row.dataset.index));
-      else if (rowButton.dataset.rowAction === 'open') await unwrap(mediaApp.openFile(file.path));
-      else if (rowButton.dataset.rowAction === 'reveal') await unwrap(mediaApp.revealFile(file.path));
-      return;
-    }
-
-    if (event.target.closest('.dup-check')) return;
     const row = event.target.closest('.dup-row');
-    if (!row) return;
-    if (selectedPaths.has(row.dataset.path)) selectedPaths.delete(row.dataset.path);
-    else selectedPaths.add(row.dataset.path);
-    refreshDupSelectionUI();
+    if (!row || !row.dataset.path) return;
+    await unwrap(mediaApp.openFile(row.dataset.path));
   });
-
-  $('dup-delete').addEventListener('click', deleteSelected);
 
   $('preview-close').addEventListener('click', closePreview);
   $('preview-prev').addEventListener('click', () => previewStep(-1));
@@ -748,9 +1024,21 @@ async function init() {
   });
 
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && previewState) {
-      closePreview();
-      return;
+    if (previewState) {
+      if (event.key === 'Escape') {
+        closePreview();
+        return;
+      }
+      if (event.key === 'ArrowLeft') {
+        event.preventDefault();
+        previewStep(-1);
+        return;
+      }
+      if (event.key === 'ArrowRight') {
+        event.preventDefault();
+        previewStep(1);
+        return;
+      }
     }
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f') {
       event.preventDefault();

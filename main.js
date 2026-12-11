@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, dialog, ipcMain, shell } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, protocol, net, shell } = require('electron');
 const path = require('node:path');
 const fsp = require('node:fs/promises');
 const { pathToFileURL } = require('node:url');
@@ -16,6 +16,12 @@ let activeScanToken = 0;
 if (process.env.MEDIA_FINDER_USER_DATA) {
   app.setPath('userData', process.env.MEDIA_FINDER_USER_DATA);
 }
+
+// 自定义协议必须在 app.ready 之前声明为特权 scheme，否则渲染进程无法 fetch/加载媒体
+protocol.registerSchemesAsPrivileged([{
+  scheme: 'media',
+  privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true }
+}]);
 
 function createWindow() {
   mainWindow = new BrowserWindow({
@@ -44,6 +50,25 @@ function createWindow() {
 }
 
 app.whenReady().then(() => {
+  // 渲染进程用 <video> 取中间帧时，需要一个带 CORS 头的同源通道，
+  // 否则 canvas 会被 file:// 媒体污染，无法读取像素。
+  protocol.handle('media', async (request) => {
+    const filePath = new URL(request.url).searchParams.get('path');
+    if (!filePath) return new Response('缺少 path 参数', { status: 400 });
+    try {
+      const headers = new Headers();
+      const range = request.headers.get('range');
+      if (range) headers.set('Range', range);
+      const response = await net.fetch(pathToFileURL(filePath).href, { headers });
+      const responseHeaders = new Headers(response.headers);
+      responseHeaders.set('Access-Control-Allow-Origin', '*');
+      responseHeaders.set('Accept-Ranges', 'bytes');
+      return new Response(response.body, { status: response.status, headers: responseHeaders });
+    } catch (error) {
+      return new Response(error && error.message ? error.message : String(error), { status: 500 });
+    }
+  });
+
   createWindow();
 
   app.on('activate', () => {
@@ -185,6 +210,50 @@ ipcMain.handle('file:trash', reply(async (_event, paths) => {
     }
   }
   return { trashed, errors };
+}));
+
+ipcMain.handle('file:move', reply(async (_event, paths) => {
+  const list = Array.isArray(paths) ? paths.filter((p) => typeof p === 'string' && p) : [];
+  if (!list.length) return { canceled: true, moved: [], failed: [] };
+
+  const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+    title: '选择移动目标文件夹',
+    properties: ['openDirectory', 'createDirectory']
+  });
+  if (canceled || !filePaths.length) return { canceled: true, moved: [], failed: [] };
+
+  const targetDir = filePaths[0];
+  const moved = [];
+  const failed = [];
+
+  for (const filePath of list) {
+    const destPath = path.join(targetDir, path.basename(filePath));
+    if (destPath === filePath) {
+      moved.push({ from: filePath, to: destPath });
+      continue;
+    }
+    try {
+      if (fs.existsSync(destPath)) {
+        failed.push({ path: filePath, error: '目标目录已存在同名文件' });
+        continue;
+      }
+      try {
+        await fs.promises.rename(filePath, destPath);
+      } catch (err) {
+        if (err && err.code === 'EXDEV') {
+          await fs.promises.copyFile(filePath, destPath);
+          await fs.promises.unlink(filePath);
+        } else {
+          throw err;
+        }
+      }
+      moved.push({ from: filePath, to: destPath });
+    } catch (error) {
+      failed.push({ path: filePath, error: error && error.message ? error.message : String(error) });
+    }
+  }
+
+  return { canceled: false, targetDir, moved, failed };
 }));
 
 ipcMain.handle('duplicates:find', reply(async () => {

@@ -18,6 +18,7 @@ contextBridge.exposeInMainWorld('mediaApp', {
   revealFile: (filePath) => invoke('file:reveal', filePath),
   fileUrl: (filePath) => invoke('file:url', filePath),
   trashFiles: (paths) => invoke('file:trash', paths),
+  moveFiles: (paths) => invoke('file:move', paths),
   removeIndexedFiles: (paths) => invoke('index:removeFiles', paths),
   pathForFile: (file) => webUtils.getPathForFile(file),
   onScanProgress: (callback) => {

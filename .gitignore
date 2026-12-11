@@ -40,6 +40,9 @@ desktop.ini
 *.swo
 *~
 
+# WorkBuddy 本地项目数据
+.workbuddy/
+
 # Electron 打包输出
 *.dmg
 *.pkg

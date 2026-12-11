@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' file: data:; media-src 'self' file: blob:;" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' file: data: media:; media-src 'self' file: blob: media:;" />
   <title>媒体文件管理器</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
@@ -93,43 +93,75 @@
         </header>
 
         <div class="result-bar">
-          <span id="result-count">共 0 个结果</span>
-          <span id="hint">点击文件行打开 · 右侧按钮在文件夹中显示</span>
+          <div class="result-bar-left">
+            <label class="batch-select-all">
+              <input type="checkbox" id="search-select-all" />
+              <span>全选</span>
+            </label>
+            <span id="search-selected-count" class="batch-count">已选 0 项</span>
+            <button id="search-move-selected" class="btn btn-ghost btn-sm" disabled>移动选中</button>
+            <button id="search-trash-selected" class="btn btn-danger btn-sm" disabled>删除选中</button>
+            <span id="result-count">共 0 个结果</span>
+          </div>
+          <span id="hint">点击文件行在右侧播放 · 勾选可批量移动或删除</span>
         </div>
 
-        <section class="table-wrap">
-          <div class="table-head">
-            <span>文件名</span>
-            <span>类型</span>
-            <span>大小</span>
-            <span>修改时间</span>
-            <span>操作</span>
-          </div>
-          <div id="result-list" class="table-body"></div>
-          <div id="empty" class="empty">
-            <div class="empty-icon">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M4 7h5l2 2h9v10H4z" /><path d="M4 7V5h7l2 2" />
-              </svg>
+        <div class="search-workspace">
+          <section class="table-wrap">
+            <div class="table-head">
+              <span class="col-check"></span>
+              <span>文件名</span>
+              <span>类型</span>
+              <span>大小</span>
+              <span>修改时间</span>
+              <span>操作</span>
             </div>
-            <strong id="empty-title">还没有索引数据</strong>
-            <p id="empty-desc">在左侧添加文件夹，然后点击「扫描并更新索引」</p>
-          </div>
-          <div id="load-more-wrap" class="load-more-wrap hidden">
-            <button id="load-more" class="btn btn-ghost">加载更多</button>
-          </div>
-        </section>
+            <div id="result-list" class="table-body"></div>
+            <div id="empty" class="empty">
+              <div class="empty-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M4 7h5l2 2h9v10H4z" /><path d="M4 7V5h7l2 2" />
+                </svg>
+              </div>
+              <strong id="empty-title">还没有索引数据</strong>
+              <p id="empty-desc">在左侧添加文件夹，然后点击「扫描并更新索引」</p>
+            </div>
+            <div id="load-more-wrap" class="load-more-wrap hidden">
+              <button id="load-more" class="btn btn-ghost">加载更多</button>
+            </div>
+          </section>
+
+          <div id="player-resizer" class="workspace-resizer hidden" title="拖动调整分割比例"></div>
+
+          <aside id="search-player" class="search-player hidden">
+            <header class="player-head">
+              <div class="player-title-wrap">
+                <strong id="player-title">未选择文件</strong>
+                <span id="player-subtitle"></span>
+              </div>
+              <button id="player-close" class="preview-close" title="关闭播放窗口">×</button>
+            </header>
+            <div id="player-media" class="player-media"></div>
+            <div id="player-meta" class="player-meta"></div>
+            <footer class="player-actions">
+              <button id="player-open" class="btn btn-ghost btn-sm">系统打开</button>
+              <button id="player-reveal" class="btn btn-ghost btn-sm">定位</button>
+              <button id="player-move" class="btn btn-ghost btn-sm">移动</button>
+              <button id="player-trash" class="btn btn-danger btn-sm">删除</button>
+            </footer>
+          </aside>
+        </div>
       </div>
 
       <div id="duplicates-view" class="view hidden">
         <div class="dup-toolbar">
           <div class="dup-note">
-            <strong>番号归并 + 同名文件</strong>
-            <span>同一番号的分段导出、不同目录下完全同名的文件都会归为一组；只做标记，不自动删除。删除会把文件移到系统废纸篓。</span>
+            <strong>番号归并 + 同名文件 + 自动中间帧比对</strong>
+            <span>进入本页后自动对每个视频提取中间一帧做画面相似度比对；点击任意文件行即可直接打开。不读取完整文件，不自动删除。</span>
           </div>
           <div class="dup-toolbar-actions">
-            <span id="dup-summary" class="dup-summary">0 组 · 未选择文件</span>
-            <button id="dup-delete" class="btn btn-danger" disabled>将选中项移到废纸篓</button>
+            <span id="dup-status" class="dup-status">等待比对…</span>
+            <span id="dup-summary" class="dup-summary">0 组</span>
           </div>
         </div>
         <div id="dup-empty" class="empty dup-empty">
@@ -198,6 +230,7 @@
 
   <div id="toast" class="toast hidden"></div>
 
+  <script src="frame-check.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
